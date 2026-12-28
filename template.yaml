@@ -1,0 +1,340 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Parameters:
+  ImageUri: {Type: String}
+  AlertEmail: {Type: String}
+  AzA: {Type: 'AWS::EC2::AvailabilityZone::Name'}
+  AzB: {Type: 'AWS::EC2::AvailabilityZone::Name'}
+Resources:
+  # ---------- Network ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties: {CidrBlock: 10.0.0.0/16, EnableDnsSupport: true, EnableDnsHostnames: true}
+  Igw: {Type: 'AWS::EC2::InternetGateway'}
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  PublicA: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.0.0.0/24, AvailabilityZone: !Ref AzA}}
+  PrivateA: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.0.10.0/24, AvailabilityZone: !Ref AzA}}
+  PrivateB: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.0.11.0/24, AvailabilityZone: !Ref AzB}}
+  PublicRt: {Type: 'AWS::EC2::RouteTable', Properties: {VpcId: !Ref Vpc}}
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  PublicAssoc: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRt}}
+  Eip: {Type: 'AWS::EC2::EIP', DependsOn: IgwAttach, Properties: {Domain: vpc}}
+  Nat: {Type: 'AWS::EC2::NatGateway', Properties: {SubnetId: !Ref PublicA, AllocationId: !GetAtt Eip.AllocationId}}
+  PrivateRt: {Type: 'AWS::EC2::RouteTable', Properties: {VpcId: !Ref Vpc}}
+  PrivateRoute: {Type: 'AWS::EC2::Route', Properties: {RouteTableId: !Ref PrivateRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}}
+  AssocA: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref PrivateA, RouteTableId: !Ref PrivateRt}}
+  AssocB: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref PrivateB, RouteTableId: !Ref PrivateRt}}
+
+  # ---------- Security groups ----------
+  LambdaSg: {Type: 'AWS::EC2::SecurityGroup', Properties: {GroupDescription: lambda, VpcId: !Ref Vpc}}
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: internal alb
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref LambdaSg}]
+  EcsSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ecs
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 4000, ToPort: 4000, SourceSecurityGroupId: !Ref AlbSg}]
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: rds
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref LambdaSg}
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref EcsSg}
+
+  # ---------- Database ----------
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties: {DBSubnetGroupDescription: private, SubnetIds: [!Ref PrivateA, !Ref PrivateB]}
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: '16'
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: 20
+      MaxAllocatedStorage: 100
+      StorageEncrypted: true
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 1
+      DBName: app
+      MasterUsername: appadmin
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups: [!Ref DbSg]
+
+  # ---------- Private GraphQL server ----------
+  Cluster: {Type: 'AWS::ECS::Cluster'}
+  EcsLogs: {Type: 'AWS::Logs::LogGroup', Properties: {RetentionInDays: 14}}
+  ExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: &ecsTrust
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: *ecsTrust
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !GetAtt Db.MasterUserSecret.SecretArn}]
+  TaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt ExecRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: server
+          Image: !Ref ImageUri
+          PortMappings: [{ContainerPort: 4000}]
+          Environment:
+            - {Name: DB_HOST, Value: !GetAtt Db.Endpoint.Address}
+            - {Name: DB_SECRET_ARN, Value: !GetAtt Db.MasterUserSecret.SecretArn}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref EcsLogs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: server}
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties: {Scheme: internal, Subnets: [!Ref PrivateA, !Ref PrivateB], SecurityGroups: [!Ref AlbSg]}
+  Tg:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties: {Port: 4000, Protocol: HTTP, TargetType: ip, VpcId: !Ref Vpc, HealthCheckPath: /health}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref Tg}]
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, PrivateRoute, AssocA, AssocB]
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref TaskDef
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration: {Subnets: [!Ref PrivateA, !Ref PrivateB], SecurityGroups: [!Ref EcsSg]}
+      LoadBalancers: [{ContainerName: server, ContainerPort: 4000, TargetGroupArn: !Ref Tg}]
+  ScaleTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${Cluster}/${Service.Name}
+      MinCapacity: 1
+      MaxCapacity: 4
+  ScalePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: cpu
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScaleTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 60
+        PredefinedMetricSpecification: {PredefinedMetricType: ECSServiceAverageCPUUtilization}
+
+  # ---------- Lambdas ----------
+  ListFn:
+    Type: AWS::Serverless::Function
+    DependsOn: [PrivateRoute, AssocA, AssocB]
+    Metadata: &build
+      BuildMethod: esbuild
+      BuildProperties: {Target: node22, EntryPoints: [src/list.ts], External: ['@aws-sdk/*', pg-native]}
+    Properties:
+      CodeUri: lambda/
+      Handler: list.handler
+      Runtime: nodejs22.x
+      Timeout: 15
+      AutoPublishAlias: live
+      DeploymentPreference: {Type: Canary10Percent5Minutes, Alarms: [!Ref ListErrors]}
+      VpcConfig: {SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref LambdaSg]}
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Db.Endpoint.Address
+          DB_SECRET_ARN: !GetAtt Db.MasterUserSecret.SecretArn
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !GetAtt Db.MasterUserSecret.SecretArn}]
+  AddFn:
+    Type: AWS::Serverless::Function
+    DependsOn: [PrivateRoute, AssocA, AssocB]
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: {Target: node22, EntryPoints: [src/add.ts]}
+    Properties:
+      CodeUri: lambda/
+      Handler: add.handler
+      Runtime: nodejs22.x
+      Timeout: 15
+      AutoPublishAlias: live
+      DeploymentPreference: {Type: Canary10Percent5Minutes, Alarms: [!Ref AddErrors]}
+      VpcConfig: {SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref LambdaSg]}
+      Environment:
+        Variables:
+          SERVER_URL: !Sub http://${Alb.DNSName}/graphql
+
+  # ---------- Public API (AppSync handles subscriptions) ----------
+  Api:
+    Type: AWS::AppSync::GraphQLApi
+    Properties: {Name: !Ref 'AWS::StackName', AuthenticationType: API_KEY}
+  ApiKey: {Type: 'AWS::AppSync::ApiKey', Properties: {ApiId: !GetAtt Api.ApiId}}
+  Schema:
+    Type: AWS::AppSync::GraphQLSchema
+    Properties:
+      ApiId: !GetAtt Api.ApiId
+      Definition: |
+        type Item { id: ID!, title: String! }
+        type Query { items: [Item!]! }
+        type Mutation { addItem(title: String!): Item! }
+        type Subscription { onItemAdded: Item @aws_subscribe(mutations: ["addItem"]) }
+  DsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: appsync.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: lambda:InvokeFunction, Resource: [!Ref ListFn.Alias, !Ref AddFn.Alias]}]
+  ListDs:
+    Type: AWS::AppSync::DataSource
+    Properties: {ApiId: !GetAtt Api.ApiId, Name: list, Type: AWS_LAMBDA, ServiceRoleArn: !GetAtt DsRole.Arn, LambdaConfig: {LambdaFunctionArn: !Ref ListFn.Alias}}
+  AddDs:
+    Type: AWS::AppSync::DataSource
+    Properties: {ApiId: !GetAtt Api.ApiId, Name: add, Type: AWS_LAMBDA, ServiceRoleArn: !GetAtt DsRole.Arn, LambdaConfig: {LambdaFunctionArn: !Ref AddFn.Alias}}
+  ListResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties: {ApiId: !GetAtt Api.ApiId, TypeName: Query, FieldName: items, DataSourceName: !GetAtt ListDs.Name}
+  AddResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: Schema
+    Properties: {ApiId: !GetAtt Api.ApiId, TypeName: Mutation, FieldName: addItem, DataSourceName: !GetAtt AddDs.Name}
+
+  # ---------- Frontend hosting ----------
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+  Oac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig: {Name: !Sub '${AWS::StackName}-oac', OriginAccessControlOriginType: s3, SigningBehavior: always, SigningProtocol: sigv4}
+  Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200
+        Origins:
+          - {Id: s3, DomainName: !GetAtt SiteBucket.RegionalDomainName, OriginAccessControlId: !Ref Oac, S3OriginConfig: {OriginAccessIdentity: ''}}
+        DefaultCacheBehavior:
+          TargetOriginId: s3
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+  SitePolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub ${SiteBucket.Arn}/*
+            Condition: {StringEquals: {'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Cdn}'}}
+
+  # ---------- Alarms ----------
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties: {Subscription: [{Protocol: email, Endpoint: !Ref AlertEmail}]}
+  ListErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties: &lambdaErr
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ListFn}, {Name: Resource, Value: !Sub '${ListFn}:live'}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+  AddErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      <<: *lambdaErr
+      Dimensions: [{Name: FunctionName, Value: !Ref AddFn}, {Name: Resource, Value: !Sub '${AddFn}:live'}]
+  Latency:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      <<: *lambdaErr
+      MetricName: Duration
+      Dimensions: [{Name: FunctionName, Value: !Ref ListFn}]
+      Statistic: Average
+      Threshold: 3000
+  Invocations:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      <<: *lambdaErr
+      MetricName: Invocations
+      Dimensions: [{Name: FunctionName, Value: !Ref ListFn}]
+      Threshold: 1000
+  DbConnections:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      <<: *lambdaErr
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Db}]
+      Statistic: Maximum
+      Threshold: 60
+  EcsCpu:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      <<: *lambdaErr
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions: [{Name: ClusterName, Value: !Ref Cluster}, {Name: ServiceName, Value: !GetAtt Service.Name}]
+      Statistic: Average
+      EvaluationPeriods: 5
+      Threshold: 80
+Outputs:
+  ApiUrl: {Value: !GetAtt Api.GraphQLUrl}
+  ApiKey: {Value: !GetAtt ApiKey.ApiKey}
+  SiteBucket: {Value: !Ref SiteBucket}
+  DistributionId: {Value: !Ref Cdn}
+  SiteUrl: {Value: !Sub 'https://${Cdn.DomainName}'}
