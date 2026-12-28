@@ -1,0 +1,59 @@
+name: deploy
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions: {id-token: write, contents: read}
+concurrency: deploy
+env:
+  STACK: gql-app
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - run: npm ci && npm run check && npm test
+        working-directory: lambda
+      - run: npm ci && npm run build
+        working-directory: server
+      - run: npm ci && npm run build
+        working-directory: frontend
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: {role-to-assume: '${{ secrets.AWS_ROLE_ARN }}', aws-region: '${{ vars.AWS_REGION }}'}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push server image
+        run: |
+          aws ecr describe-repositories --repository-names $STACK >/dev/null 2>&1 || aws ecr create-repository --repository-name $STACK
+          IMAGE=${{ steps.ecr.outputs.registry }}/$STACK:$GITHUB_SHA
+          docker build -t $IMAGE server && docker push $IMAGE
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+      - name: Deploy stack
+        run: |
+          npm i -g esbuild@0.25.0
+          (cd lambda && npm ci)
+          sam build
+          sam deploy --stack-name $STACK --resolve-s3 --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset --no-fail-on-empty-changeset \
+            --parameter-overrides ImageUri=$IMAGE AlertEmail=${{ vars.ALERT_EMAIL }} AzA=${{ vars.AWS_REGION }}a AzB=${{ vars.AWS_REGION }}b
+      - name: Publish frontend
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          cd frontend && npm ci
+          VITE_API_URL=$(out ApiUrl) VITE_API_KEY=$(out ApiKey) npm run build
+          aws s3 sync dist s3://$(out SiteBucket) --exclude index.html --cache-control max-age=31536000,immutable
+          aws s3 cp dist/index.html s3://$(out SiteBucket)/index.html --cache-control no-cache
+          aws cloudfront create-invalidation --distribution-id $(out DistributionId) --paths /index.html
+          echo "Site: $(out SiteUrl)"
